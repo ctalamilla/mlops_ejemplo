@@ -14,6 +14,7 @@ from tasks.entrenamiento_utils import (
     train_knn_optuna_minio
 )
 from tasks.entrenamiento_balanceado import train_lgbm_balanced_optuna_minio
+from tasks.entrenamiento_histgb import train_histgb_optuna_minio
 from tasks.prediccion_utils import seleccionar_mejor_modelo, predict_datos_actuales, test_endpoints_predict
 
 def notificar_api_reload():
@@ -86,6 +87,12 @@ with DAG(
         python_callable=train_lgbm_balanced_optuna_minio
     )
 
+    # Experimento 6: HistGradientBoosting de scikit-learn (sin dependencias nuevas)
+    train_histgb = PythonOperator(
+        task_id="train_histgb",
+        python_callable=train_histgb_optuna_minio
+    )
+
     seleccionar_modelo = PythonOperator(
         task_id="seleccionar_mejor_modelo",
         python_callable=seleccionar_mejor_modelo
@@ -110,7 +117,7 @@ with DAG(
 
     # Definimos el flujo de dependencias
     conectar_minio >> descargar_dataset_task >> procesar_dataset_minio_task >> split_dataset_minio_task >> mlflow_test_run
-    entrenamientos = [train_lightgbm, train_randomforest, train_logisticregression, train_knn, train_lgbm_balanced]
+    entrenamientos = [train_lightgbm, train_randomforest, train_logisticregression, train_knn, train_lgbm_balanced, train_histgb]
     mlflow_test_run >> entrenamientos
     entrenamientos >> seleccionar_modelo
     seleccionar_modelo >> recargar_modelo_api #>> predict_actual >> test_endpoints

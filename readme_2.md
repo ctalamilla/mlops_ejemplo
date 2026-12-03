@@ -118,7 +118,8 @@ flowchart LR
     E --> T3[train_logisticregression]
     E --> T4[train_knn]
     E --> T5[train_lgbm_balanced]
-    T1 & T2 & T3 & T4 & T5 --> S[seleccionar_mejor_modelo] --> R[recargar_modelo_api]
+    E --> T6[train_histgb]
+    T1 & T2 & T3 & T4 & T5 & T6 --> S[seleccionar_mejor_modelo] --> R[recargar_modelo_api]
 ```
 
 | # | Tarea | Qué hace | Salida |
@@ -128,17 +129,17 @@ flowchart LR
 | 3 | `procesar_dataset_minio` | Quita columnas excluidas, imputa nulos numéricos con la media | `dataset_backup.json` |
 | 4 | `split_dataset_minio` | Crea `Date_num`, elimina columnas no usadas, split 70/30 estratificado | `splits/X_train.json`, `X_test.json`, `y_train.json`, `y_test.json` |
 | 5 | `mlflow_test_run` | *Smoke test* de conectividad con MLflow | run de prueba |
-| 6 | `train_*` (×5, **en paralelo**) | Optuna (maximiza Recall, o F2 en el modelo balanceado) → entrena el modelo final → registra en MLflow → sube `.pkl` | `modelos/<modelo>_model.pkl` + run en MLflow |
-| 7 | `seleccionar_mejor_modelo` | Busca en MLflow el run con mayor Recall entre los 5 experimentos y publica **ese** modelo | `best_model/<modelo>_<AAAAMMDD_HHMMSS>.pkl` |
+| 6 | `train_*` (×6, **en paralelo**) | Optuna (maximiza Recall, o F2 en los modelos balanceados) → entrena el modelo final → registra en MLflow → sube `.pkl` | `modelos/<modelo>_model.pkl` + run en MLflow |
+| 7 | `seleccionar_mejor_modelo` | Busca en MLflow el run con mayor Recall entre los 6 experimentos y publica **ese** modelo | `best_model/<modelo>_<AAAAMMDD_HHMMSS>.pkl` |
 | 8 | `recargar_modelo_api` | `POST /reload` a FastAPI para que tome el modelo nuevo | API actualizada |
 
-**Por qué paralelo:** los 5 entrenamientos son independientes; con CeleryExecutor se ejecutan a la vez en el worker.
+**Por qué paralelo:** los 6 entrenamientos son independientes; con CeleryExecutor se ejecutan a la vez en el worker.
 
 ---
 
 ## 6. Entrenamiento y selección de modelos
 
-**Mensaje clave:** 5 experimentos compiten; Optuna ajusta cada uno y MLflow decide el ganador por Recall.
+**Mensaje clave:** 6 experimentos compiten; Optuna ajusta cada uno y MLflow decide el ganador por Recall.
 
 | Modelo | Hiperparámetros buscados por Optuna | Preprocesamiento |
 |---|---|---|
@@ -147,18 +148,22 @@ flowchart LR
 | Regresión Logística | `C`, `max_iter`, `solver` | `StandardScaler` dentro de un `Pipeline` |
 | KNN | `n_neighbors`, `weights`, `p` | `StandardScaler` dentro de un `Pipeline` |
 | **LightGBM balanceado** (exp. 5) | `num_leaves`, `max_depth`, `learning_rate`, `n_estimators`, `min_child_samples`, `subsample`, `colsample_bytree`, `reg_lambda` — 20 trials, objetivo **F2**, semilla fija | `class_weight='balanced'` |
+| **HistGradientBoosting** (exp. 6, scikit-learn) | `learning_rate`, `max_iter`, `max_leaf_nodes`, `max_depth`, `min_samples_leaf`, `l2_regularization` — 20 trials, objetivo **F2**, semilla fija | `class_weight='balanced'` |
 
 **Resultados de una ejecución real (Recall sobre test):**
 
 | Modelo | Recall | Precisión | F1 | ROC-AUC |
 |---|---|---|---|---|
-| **LightGBM balanceado** 🏆 | **0,583** | 0,288 | **0,385** | **0,746** |
+| **HistGradientBoosting** 🏆 | **0,609** | 0,285 | **0,388** | **0,747** |
+| LightGBM balanceado | 0,583 | 0,288 | 0,385 | 0,746 |
 | LightGBM | 0,270 – 0,304 | 0,456 | 0,339 | 0,741 |
 | Random Forest | 0,183 – 0,261 | — | — | — |
 | KNN | 0,209 – 0,226 | — | — | 0,672 |
 | Regresión Logística | 0,017 – 0,026 | — | — | — |
 
 **Lectura:** con solo 12,7 % de positivos, los modelos originales aprenden a decir casi siempre "sin polvo". Al compensar el desbalance (`class_weight='balanced'`) el modelo detecta **más del doble de eventos reales** (Recall 0,27 → 0,58) y mejora F1 y AUC, a cambio de más falsas alarmas (precisión 0,46 → 0,29): un intercambio deseable cuando no detectar polvo es lo más costoso.
+
+**Experimento 6 — HistGradientBoosting** (`plugins/tasks/entrenamiento_histgb.py`): gradient boosting por histogramas de scikit-learn, la misma idea que LightGBM pero sin dependencias nuevas en las imágenes (no hubo que reconstruir nada). Usa la misma receta que el experimento 5 (`class_weight='balanced'` + F2 + semilla) y lo supera apenas: detecta **70 de 115** eventos frente a 67. Cualquier modelo de scikit-learn se suma igual: un módulo en `plugins/tasks/`, una tarea en el DAG y el nombre del experimento en `seleccionar_mejor_modelo` (artefacto `<nombre>_model`).
 
 **Por qué F2 y no Recall puro en Optuna:** optimizar sólo Recall con clases balanceadas lleva a marcar todos los días como polvo (Recall = 1, modelo inútil). F2 prioriza Recall pero sigue penalizando las falsas alarmas.
 
@@ -607,7 +612,7 @@ Visualmente: **Kafka UI** (http://localhost:8085) → *Topics* → `predictions`
 **Mensaje clave:** la plataforma está completa; el siguiente salto de valor está en el modelo y en el monitoreo.
 
 - **Mejorar el modelo:** el desbalance ya se atacó (Recall 0,58); siguientes pasos: ajustar el umbral de decisión, agregar features temporales (lags, promedios móviles, estación del año), validación cruzada temporal y un set de validación separado del de test (hoy Optuna y la selección usan el mismo test).
-- **Reproducibilidad de Optuna:** sólo el experimento balanceado fija la semilla; en los otros cuatro cada ejecución produce modelos distintos y puede haber empates de Recall.
+- **Reproducibilidad de Optuna:** sólo los experimentos 5 y 6 fijan la semilla; en los otros cuatro cada ejecución produce modelos distintos y puede haber empates de Recall.
 - **Datos del producer:** simula presión a nivel del mar (~1013 hPa) mientras la estación real está en altura (~620 hPa) → conviene reproducir datos históricos reales.
 - **Datos actuales reales:** las tareas `predict_datos_actuales` y `test_fastapi_endpoints` (API de la estación tca-ssrm.com) están desactivadas; requieren credenciales `TCA_SSRM_USER` / `TCA_SSRM_PSWD`.
 - **Monitoreo:** agregar detección de *data drift* y alertas, y usar el MLflow Model Registry (stages Staging/Production) en lugar de la convención por timestamp.

@@ -21,6 +21,7 @@ def seleccionar_mejor_modelo(**kwargs):
         "logisticregression_experiment",
         "knn_experiment",
         "lgbm_balanced_experiment",
+        "histgb_experiment",
     ]
 
     best_score = -1
